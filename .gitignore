@@ -1,0 +1,5 @@
+# Project-specific ignores only — common patterns in ~/.claude/shared/gitignore_global
+# .env* repeated here as a backstop: the global file is on Google Drive and is silently skipped if Drive isn't available
+.env*
+# holds database URLs with passwords
+connections.json
