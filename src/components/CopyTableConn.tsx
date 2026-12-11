@@ -3,6 +3,7 @@
 import { useState, Fragment } from 'react'
 import { MyButton } from 'rs7-shared/MyButton'
 import { MyInput } from 'rs7-shared/MyInput'
+import { MyToggle } from 'rs7-shared/MyToggle'
 import MySelectMulti from 'rs7-shared/MySelectMulti'
 import { MyConfirmDialog } from 'rs7-shared/MyConfirmDialog'
 import type { ConfirmDialogInt } from 'rs7-shared/MyConfirmDialog'
@@ -515,9 +516,9 @@ export default function CopyTableConn({ connections }: { connections: Connection
               <thead className='sticky top-0'>
                 <tr>
                   <th className='px-2 py-1 border-b bg-gray-50'>
-                    <input
-                      type='checkbox'
-                      checked={allSelected}
+                    <MyToggle
+                      inputName='copy_select_all'
+                      inputValue={allSelected}
                       onChange={toggleAll}
                       disabled={selectableRows.length === 0}
                     />
@@ -560,9 +561,9 @@ export default function CopyTableConn({ connections }: { connections: Connection
                     <tr className='border-b border-gray-100'>
                       <td className='px-2 py-1 text-center bg-gray-50'>
                         {!isTargetOnly && (
-                          <input
-                            type='checkbox'
-                            checked={selectedTables.has(r.table)}
+                          <MyToggle
+                            inputName={`copy_select_${r.table}`}
+                            inputValue={selectedTables.has(r.table)}
                             onChange={() => toggleTable(r.table)}
                           />
                         )}
