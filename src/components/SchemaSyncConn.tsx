@@ -3,6 +3,7 @@
 import { useState } from 'react'
 import { MyButton } from 'rs7-shared/MyButton'
 import { MyInput } from 'rs7-shared/MyInput'
+import { MyTab } from 'rs7-shared/MyTab'
 import MySelectMulti from 'rs7-shared/MySelectMulti'
 import { MyHelp } from 'rs7-shared/MyHelp'
 import type { HelpItem } from 'rs7-shared/MyHelp'
@@ -245,6 +246,8 @@ export default function SchemaSyncConn({ connections }: { connections: Connectio
     : {}
 
   const selectedRow = result?.rows.find(r => r.table_name === selectedTable) ?? null
+  const isModeDb    = compareMode === 'db'
+  const isModeFile  = compareMode === 'file'
 
   return (
     <div className='space-y-4'>
@@ -263,26 +266,14 @@ export default function SchemaSyncConn({ connections }: { connections: Connectio
         <div className='flex items-center gap-2'>
           <label className='text-xs font-bold w-16 text-right shrink-0'>Compare</label>
           <div className='flex items-center gap-4'>
-            <label className='flex items-center gap-1 text-xs cursor-pointer'>
-              <input
-                type='radio'
-                name='compareMode'
-                value='db'
-                checked={compareMode === 'db'}
-                onChange={() => handleModeChange('db')}
-              />
-              Target DB
-            </label>
-            <label className='flex items-center gap-1 text-xs cursor-pointer'>
-              <input
-                type='radio'
-                name='compareMode'
-                value='file'
-                checked={compareMode === 'file'}
-                onChange={() => handleModeChange('file')}
-              />
-              scripts/schema.sql
-            </label>
+            <div className='flex items-center gap-1'>
+              <MyTab variant='pill' active={isModeDb} onClick={() => handleModeChange('db')}>
+                Target DB
+              </MyTab>
+              <MyTab variant='pill' active={isModeFile} onClick={() => handleModeChange('file')}>
+                scripts/schema.sql
+              </MyTab>
+            </div>
             {compareMode === 'file' && (
               <MyButton onClick={handleRegenerate} overrideClass='h-6 px-2 py-2' disabled={!sourceKey || running}>
                 Overwrite schema.sql

@@ -4,6 +4,7 @@ import { useState } from 'react'
 import { MyButton } from 'rs7-shared/MyButton'
 import { MyHelp } from 'rs7-shared/MyHelp'
 import type { HelpItem } from 'rs7-shared/MyHelp'
+import { MyTab } from 'rs7-shared/MyTab'
 import { generateCreateSQLFromUrl } from '@/src/actions/schemaSyncActions'
 import type { TableDDL } from '@/src/actions/schemaSyncActions'
 import ConnectionPicker from './ConnectionPicker'
@@ -19,6 +20,18 @@ const HELP_ITEMS: HelpItem[] = [
     body: 'Click a table name on the left to see its CREATE TABLE statement and associated indexes on the right.',
   },
 ]
+
+//
+//  Table picker row styling — MyTab pill classes set to the picker's own row look
+//  (same classes the former raw <button> rows used). text-left / border-b live in the pill
+//  classes, not ROW_LAYOUT_CLASS, because myMergeClasses would let them replace the
+//  text colour / border colour classes.
+//
+const ROW_LAYOUT_CLASS         = 'w-full truncate hover:bg-blue-50'
+const ALL_ROW_ACTIVE_CLASS     = 'text-left px-2 py-1 text-xs font-semibold border-b border-gray-200 bg-blue-100 text-blue-800'
+const ALL_ROW_INACTIVE_CLASS   = 'text-left px-2 py-1 text-xs font-semibold border-b border-gray-200 text-gray-500'
+const TABLE_ROW_ACTIVE_CLASS   = 'text-left px-2 py-1 text-xs font-mono border-b border-gray-100 bg-blue-100 font-semibold text-blue-800'
+const TABLE_ROW_INACTIVE_CLASS = 'text-left px-2 py-1 text-xs font-mono border-b border-gray-100 text-gray-700'
 
 //----------------------------------------------------------------------------------------------
 //  CreateSQLConn — generate CREATE TABLE DDL from a database selected via ConnectionPicker
@@ -56,6 +69,9 @@ export default function CreateSQLConn({ connections }: { connections: Connection
     }
   }
 
+  const isAllSelected = selectedTable === '__all__'
+  const tableRows     = tableDDLs.map(t => ({ table_name: t.table_name, isSelected: selectedTable === t.table_name }))
+
   return (
     <div className='space-y-4'>
       <div className='flex items-center gap-2'>
@@ -88,24 +104,28 @@ export default function CreateSQLConn({ connections }: { connections: Connection
       {tableDDLs.length > 0 && (
         <div className='flex gap-2 border rounded bg-white' style={{ minHeight: '300px' }}>
           <div className='w-48 shrink-0 border-r overflow-y-auto'>
-            <button
+            <MyTab
+              variant='pill'
+              active={isAllSelected}
               onClick={() => setSelectedTable('__all__')}
-              className={`w-full text-left px-2 py-1 text-xs font-semibold truncate border-b border-gray-200 hover:bg-blue-50 ${
-                selectedTable === '__all__' ? 'bg-blue-100 text-blue-800' : 'text-gray-500'
-              }`}
+              pillActiveClass={ALL_ROW_ACTIVE_CLASS}
+              pillInactiveClass={ALL_ROW_INACTIVE_CLASS}
+              overrideClass={ROW_LAYOUT_CLASS}
             >
               All Tables
-            </button>
-            {tableDDLs.map(t => (
-              <button
+            </MyTab>
+            {tableRows.map(t => (
+              <MyTab
                 key={t.table_name}
+                variant='pill'
+                active={t.isSelected}
                 onClick={() => setSelectedTable(t.table_name)}
-                className={`w-full text-left px-2 py-1 text-xs font-mono truncate border-b border-gray-100 hover:bg-blue-50 ${
-                  selectedTable === t.table_name ? 'bg-blue-100 font-semibold text-blue-800' : 'text-gray-700'
-                }`}
+                pillActiveClass={TABLE_ROW_ACTIVE_CLASS}
+                pillInactiveClass={TABLE_ROW_INACTIVE_CLASS}
+                overrideClass={ROW_LAYOUT_CLASS}
               >
                 {t.table_name}
-              </button>
+              </MyTab>
             ))}
           </div>
           <div className='flex-1 p-2 overflow-auto'>
