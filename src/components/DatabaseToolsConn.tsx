@@ -3,18 +3,20 @@
 import { useState, useEffect } from 'react'
 import { MyTab } from 'rs7-shared/MyTab'
 import CopyTableConn from './CopyTableConn'
+import BridgeTrackerPromoteConn from './BridgeTrackerPromoteConn'
 import SchemaSyncConn from './SchemaSyncConn'
 import BackupConn from './BackupConn'
 import CreateSQLConn from './CreateSQLConn'
 import LoggingConn from './LoggingConn'
 import type { ConnectionEntry } from '@/src/types/connections'
 
-type Tab = 'backup' | 'copy' | 'schema' | 'createsql' | 'logging'
+type Tab = 'backup' | 'copy' | 'promote' | 'schema' | 'createsql' | 'logging'
 
 const TABS: { id: Tab; label: string }[] = [
   { id: 'createsql', label: 'Create SQL' },
   { id: 'schema',    label: 'Schema Sync' },
   { id: 'copy',      label: 'Copy Tables' },
+  { id: 'promote',   label: 'Bridge Tracker → Prod' },
   { id: 'backup',    label: 'Backup' },
   { id: 'logging',   label: 'Logging' },
 ]
@@ -62,6 +64,7 @@ export default function DatabaseToolsConn({ connections }: { connections: Connec
       <div className='pt-3'>
         <div className={activeTab === 'backup'    ? '' : 'hidden'}><BackupConn     connections={connections} /></div>
         <div className={activeTab === 'copy'      ? '' : 'hidden'}><CopyTableConn  connections={connections} /></div>
+        <div className={activeTab === 'promote'   ? '' : 'hidden'}><BridgeTrackerPromoteConn connections={connections} /></div>
         <div className={activeTab === 'schema'    ? '' : 'hidden'}><SchemaSyncConn connections={connections} /></div>
         <div className={activeTab === 'createsql' ? '' : 'hidden'}><CreateSQLConn  connections={connections} /></div>
         <div className={activeTab === 'logging'   ? '' : 'hidden'}><LoggingConn key={loggingKey} /></div>

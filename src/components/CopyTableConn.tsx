@@ -288,7 +288,11 @@ export default function CopyTableConn({ connections }: { connections: Connection
       setMessage(result.success ? `${table} truncated` : `Truncate failed: ${result.message}`)
       setCopiedTables(prev => { const next = new Set(prev); next.delete(table); return next })
       setFailedTables(prev => { const next = new Set(prev); next.delete(table); return next })
-      await handleRefresh()
+      //
+      //  Update just this row instead of re-running the full comparison (two pg_dumps plus
+      //  eight metadata queries took 10+ seconds). Refresh still gives exact values.
+      //
+      if (result.success) applyTruncateToRow(table)
     } catch (error) {
       setMessage(`Error: ${(error as Error).message}`)
     } finally {
@@ -325,13 +329,53 @@ export default function CopyTableConn({ connections }: { connections: Connection
       setSelectedTables(prev => { const next = new Set(prev); next.delete(table); return next })
       setCopiedTables(prev => { const next = new Set(prev); next.delete(table); return next })
       setFailedTables(prev => { const next = new Set(prev); next.delete(table); return next })
-      await handleRefresh()
+      //
+      //  Update just this row instead of re-running the full comparison (two pg_dumps plus
+      //  eight metadata queries took 10+ seconds). Refresh still gives exact values.
+      //
+      if (result.success) applyDropToRows(table)
     } catch (error) {
       setMessage(`Error: ${(error as Error).message}`)
     } finally {
       setRunning(false)
       setRunningKey(null)
     }
+  }
+
+  //----------------------------------------------------------------------------------------------
+  //  applyTruncateToRow — marks a truncated table's target side as empty in the comparison
+  //  Params: table — the table just truncated in the target
+  //  Target seq / max id / size are blanked rather than guessed; Refresh shows exact values.
+  //----------------------------------------------------------------------------------------------
+  function applyTruncateToRow(table: string) {
+    setRows(prev => prev.map(r => (
+      r.table === table
+        ? { ...r, targetCount: 0, targetMaxId: null, targetNextSeq: null, targetSize: null }
+        : r
+    )))
+  }
+
+  //----------------------------------------------------------------------------------------------
+  //  applyDropToRows — removes a dropped table's target side from the comparison
+  //  Params: table — the table just dropped from the target
+  //  A table that also exists in source becomes Source Only; a Target Only row is removed.
+  //----------------------------------------------------------------------------------------------
+  function applyDropToRows(table: string) {
+    setRows(prev => prev.flatMap(r => {
+      if (r.table !== table) return [r]
+      if (r.status === 'only_in_target') return []
+      const dropped: TableComparisonRow = {
+        ...r,
+        status:        'only_in_source',
+        targetCount:   null,
+        targetNextSeq: null,
+        targetMaxId:   null,
+        targetSize:    null,
+        targetDDL:     null,
+      }
+      return [dropped]
+    }))
+    setDiffTable(prev => (prev === table ? '' : prev))
   }
 
   //----------------------------------------------------------------------------------------------
