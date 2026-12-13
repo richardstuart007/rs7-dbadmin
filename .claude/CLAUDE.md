@@ -28,6 +28,9 @@ Flat list of named connections — one entry per database environment:
 - `src/components/DatabaseToolsConn.tsx` — tab container (Copy Tables / Schema Sync)
 - `src/components/CopyTableConn.tsx` — table copy UI; calls server actions from rs7-shared/copyTables
 - `src/components/SchemaSyncConn.tsx` — schema compare UI; calls compareDDLsFromUrls (pg_dump --schema-only per table)
+- `src/components/BridgeTrackerPromoteConn.tsx` — "Bridge Tracker → Prod" tab: fixed-direction full replace of rs7-bridge-tracker prod from local (Check → confirm → truncate + copy_tables per table → OK/MISMATCH)
+- `src/actions/bridgeTrackerPromoteActions.ts` — promote_table (truncate_table + copy_tables), fetch_max_se_date, promote_log
+- `src/lib/constants.ts` — project constants (BRIDGE_TRACKER_PROMOTE_SOURCE_KEY / _TARGET_KEY / _TABLES)
 - `src/components/ConnectionPicker.tsx` — dropdown for selecting a database connection
 - `src/actions/schemaSyncActions.ts` — fetchTableCountsFromUrl server action (URL-based row counts)
 - `src/types/connections.ts` — ConnectionEntry, Connection, ConnectionsFile types

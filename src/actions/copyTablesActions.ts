@@ -233,6 +233,9 @@ export async function vacuum_table({
 //----------------------------------------------------------------------------------
 //  copy_tables — copy selected tables from source to target using pg_dump/psql
 //  Repairs sequences after each table. Skips tables with existing rows in target.
+//  psql runs with ON_ERROR_STOP=1; its stderr is parsed so load failures are reported.
+//  Change history:
+//    2026-12-12 — psql now runs with ON_ERROR_STOP=1 and stderr is parsed for errors
 //----------------------------------------------------------------------------------
 export async function copy_tables({
   sourceUrl,
@@ -295,18 +298,37 @@ export async function copy_tables({
         .join('\n')
       writeFileSync(tmpFile, filtered, 'utf8')
 
+      //
+      //  ON_ERROR_STOP makes psql exit non-zero on the first error, so execPg throws and the
+      //  error text (written by psql to stderr, not stdout) is captured and parsed too.
+      //  Without it a failed load was only visible in stderr and could be missed.
+      //
       let psqlOutput = ''
+      let psqlFailed = false
       try {
-        psqlOutput = execPg(`psql "${cleanTarget}" -f "${tmpFile}"`, { encoding: 'utf8' }) as string
+        psqlOutput = execPg(`psql -v ON_ERROR_STOP=1 "${cleanTarget}" -f "${tmpFile}"`, { encoding: 'utf8' }) as string
       } catch (error) {
-        psqlOutput = (error as any).stdout ?? ''
+        psqlFailed = true
+        psqlOutput = `${(error as any).stdout ?? ''}\n${(error as any).stderr ?? ''}`
       }
 
-      for (const log of parsePsqlOutput(psqlOutput)) {
+      const psqlLogs = parsePsqlOutput(psqlOutput)
+      for (const log of psqlLogs) {
         const tagged: CopyLog = { event: log.event, detail: `${table} — ${log.detail}` }
         tableLogs.push(tagged)
         allLogs.push(tagged)
         if (log.event === 'ERROR') hasError = true
+      }
+
+      //
+      //  psql failed but printed nothing recognisable as an ERROR line — still report it
+      //
+      const psqlErrorLogged = psqlLogs.some(l => l.event === 'ERROR')
+      if (psqlFailed && !psqlErrorLogged) {
+        const log: CopyLog = { event: 'ERROR', detail: `${table} — psql failed with no error text` }
+        tableLogs.push(log)
+        allLogs.push(log)
+        hasError = true
       }
 
       const seqLogs = await repair_sequences(cleanTarget, table)
