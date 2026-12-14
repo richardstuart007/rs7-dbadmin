@@ -45,6 +45,25 @@ SQL utility functions in this project accept a `url` parameter to connect to arb
 
 Schema Sync reads/regenerates `C:\claude\rs7\<connection key>\scripts\schema.sql` (`src/lib/schemaPaths.ts`), so connection keys in `connections.json` must match rs7 project folder names (e.g. `rs7-chess`).
 
+## Production
+
+rs7-dbadmin is local only: it is never deployed (no Vercel). It reaches the production databases
+only through the `production` entries in `connections.json`. Hosts and database names only below;
+the URLs and passwords stay in `connections.json`.
+
+| Connection key       | Production host                                                    | Database   |
+|----------------------|--------------------------------------------------------------------|------------|
+| `rs7-chess`          | `ep-cool-grass-atch2jgo-pooler.c-9.us-east-1.aws.neon.tech`        | `neondb`   |
+| `rs7-chess_masters`  | `ep-flat-silence-avdi23au-pooler.c-11.us-east-1.aws.neon.tech`     | `neondb`   |
+| `rs7-bridgeschool`   | `ep-dry-dew-a48su4hd-pooler.us-east-1.aws.neon.tech`               | `verceldb` |
+| `rs7-bridge-tracker` | `ep-still-flower-amv17pyu-pooler.c-5.us-east-1.aws.neon.tech`      | `neondb`   |
+
+- Production labels are `<key> Production`, matching the `<key> Local` labels.
+- rs7-bridge-tracker's production database is filled by the "Copy rs7-bridge-tracker: local → prod"
+  button (Bridge Tracker → Prod tab), a full replace from local.
+- `rs7-infostore` and `rs7-bristol-house` have no production entry yet. They move to Vercel + Neon
+  later.
+
 ## Key conventions
 
 - POSTGRES_URL in `.env` is optional (used only for write_Logging; failures are silent)
