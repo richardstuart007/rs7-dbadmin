@@ -20,6 +20,10 @@ import {
 } from '@/src/actions/copyTablesActions'
 import type { CopyLog, TableComparisonRow } from '@/src/actions/copyTablesActions'
 import type { TableStatus } from '@/src/actions/schemaUtils'
+import type { DuplicateRun } from '@/src/lib/duplicateRun'
+import { DUPLICATE_GROUP_NAME } from '@/src/lib/constants'
+import { useDuplicateRun } from './useDuplicateRun'
+import DuplicateProgress from './DuplicateProgress'
 import ConnectionPicker from './ConnectionPicker'
 import { statusMeta, STATUS_FILTER_OPTIONS, lineDiff, DiffPreBlock } from './SchemaSyncConn'
 import type { ConnectionEntry } from '@/src/types/connections'
@@ -36,6 +40,10 @@ const HELP_ITEMS: HelpItem[] = [
   {
     heading: 'Copy Tables',
     body: 'Copies selected tables from source to target using pg_dump / psql. Tables with existing rows in target are skipped — use Truncate first to clear them.',
+  },
+  {
+    heading: 'Duplicate',
+    body: 'Makes the target table an exact copy of the source table: drops it on the target, creates it again with every source row, creates its indexes and resets its sequence. Works whether or not the table exists on the target. Runs on the server with live progress; each step is saved in tdba_log. (On the Backup tab, Duplicate means something else: an empty copy inside one database.)',
   },
   {
     heading: 'Truncate',
@@ -75,7 +83,7 @@ export default function CopyTableConn({ connections }: { connections: Connection
   const [failedTables, setFailedTables]       = useState<Set<string>>(new Set())
   const [logs, setLogs]                       = useState<CopyLog[]>([])
   const [message, setMessage]                 = useState('')
-  const [running, setRunning]                 = useState(false)
+  const [actionRunning, setRunning]           = useState(false)
   const [runningKey, setRunningKey]           = useState<string | null>(null)
   const [backupPrefix, setBackupPrefix]       = useState('')
   const [backupLogs, setBackupLogs]           = useState<CopyLog[]>([])
@@ -85,6 +93,18 @@ export default function CopyTableConn({ connections }: { connections: Connection
   const [confirmDialog, setConfirmDialog]     = useState<ConfirmDialogInt>({
     isOpen: false, title: '', subTitle: '', onConfirm: () => {},
   })
+
+  const duplicate = useDuplicateRun({
+    group_name: DUPLICATE_GROUP_NAME,
+    caller:     'CopyTableConn',
+    onFinished: applyDuplicateToRow,
+  })
+  //
+  //  A duplicate runs on the server, so it blocks this tab's other actions through its own flag
+  //
+  const running          = actionRunning || duplicate.copying
+  const duplicatingTable = duplicate.copying ? (duplicate.run?.rows[0]?.table ?? '') : ''
+  const showDuplicate    = duplicate.run !== null || duplicate.problem !== ''
 
   const sourceConn  = connections.find(c => c.key === sourceKey)
   const targetConn  = connections.find(c => c.key === targetKey)
@@ -343,6 +363,69 @@ export default function CopyTableConn({ connections }: { connections: Connection
   }
 
   //----------------------------------------------------------------------------------------------
+  //  handleDuplicate — shows confirmation before replacing a target table with the source one
+  //  Params: table — the table to duplicate
+  //----------------------------------------------------------------------------------------------
+  function handleDuplicate(table: string) {
+    setConfirmDialog({
+      isOpen:    true,
+      title:     `Duplicate ${table}`,
+      subTitle:  `FROM ${sourceConn?.label ?? ''}  →  TO ${targetConn?.label ?? ''}`,
+      line1:     'The target table is dropped and created again from source, with its rows and indexes.',
+      line2:     'Rows that exist only on the target are removed. This cannot be undone.',
+      line3:     diffProject ? '⚠ Source and target are different projects.' : undefined,
+      onConfirm: () => performDuplicate(table),
+    })
+  }
+
+  //----------------------------------------------------------------------------------------------
+  //  performDuplicate — starts the duplicate on the server; useDuplicateRun follows it
+  //  Params: table — the table to duplicate
+  //----------------------------------------------------------------------------------------------
+  async function performDuplicate(table: string) {
+    setConfirmDialog(prev => ({ ...prev, isOpen: false }))
+    if (!sourceConn?.url || !targetConn?.url) return
+    setMessage('')
+    await duplicate.start({
+      sourceUrl:   sourceConn.url,
+      targetUrl:   targetConn.url,
+      sourceKey:   sourceConn.key,
+      targetKey:   targetConn.key,
+      sourceLabel: sourceConn.label,
+      targetLabel: targetConn.label,
+      tables:      [table],
+    })
+  }
+
+  //----------------------------------------------------------------------------------------------
+  //  applyDuplicateToRow — shows a finished duplicate in the comparison, if it is still for the
+  //  selected source and target
+  //  Params: run — the finished run
+  //  As after a truncate, the target size / max id / next seq are blanked; Refresh shows them.
+  //----------------------------------------------------------------------------------------------
+  function applyDuplicateToRow(run: DuplicateRun) {
+    if (run.sourceKey !== sourceKey || run.targetKey !== targetKey) return
+    const [done] = run.rows
+    const failed = run.error !== ''
+    setRows(prev => prev.map(r => {
+      if (r.table !== done.table || !done.checked) return r
+      const updated: TableComparisonRow = {
+        ...r,
+        status:        failed ? (done.targetAfter === null ? 'only_in_source' : r.status) : 'identical',
+        sourceCount:   done.sourceAfter,
+        targetCount:   done.targetAfter,
+        targetMaxId:   null,
+        targetNextSeq: null,
+        targetSize:    null,
+        targetDDL:     failed ? (done.targetAfter === null ? null : r.targetDDL) : r.sourceDDL,
+      }
+      return updated
+    }))
+    setCopiedTables(prev => { const next = new Set(prev); if (failed) next.delete(done.table); else next.add(done.table); return next })
+    setFailedTables(prev => { const next = new Set(prev); if (failed) next.add(done.table); else next.delete(done.table); return next })
+  }
+
+  //----------------------------------------------------------------------------------------------
   //  applyTruncateToRow — marks a truncated table's target side as empty in the comparison
   //  Params: table — the table just truncated in the target
   //  Target seq / max id / size are blanked rather than guessed; Refresh shows exact values.
@@ -515,6 +598,10 @@ export default function CopyTableConn({ connections }: { connections: Connection
 
       {message && <p className='text-xs text-red-700'>{message}</p>}
 
+      {showDuplicate && (
+        <DuplicateProgress run={duplicate.run} logs={duplicate.logs} logsOk={duplicate.logsOk} problem={duplicate.problem} />
+      )}
+
       {rows.length > 0 && (
         <div className='space-y-2'>
 
@@ -600,6 +687,8 @@ export default function CopyTableConn({ connections }: { connections: Connection
                   const targetSeqBad  = r.targetNextSeq !== null && r.targetMaxId !== null && r.targetNextSeq <= r.targetMaxId
                   const isDifferent = r.status === 'different'
                   const diffOpen    = diffTable === r.table
+                  const canDuplicate   = r.status !== 'only_in_target'
+                  const duplicateLabel = duplicatingTable === r.table ? 'Running...' : 'Duplicate'
                   return (
                     <Fragment key={r.table}>
                     <tr className='border-b border-gray-100'>
@@ -704,8 +793,19 @@ export default function CopyTableConn({ connections }: { connections: Connection
                         )}
                       </td>
                       <td className='px-2 py-1'>
-                        {r.targetCount !== null && (
-                          <div className='flex items-center gap-1'>
+                        <div className='flex items-center gap-1'>
+                          {canDuplicate && (
+                            <MyButton
+                              onClick={() => handleDuplicate(r.table)}
+                              overrideClass='h-5 px-1.5 py-0 text-xs bg-red-500 hover:bg-red-600 shrink-0'
+                              disabled={running}
+                              aria-disabled={running}
+                            >
+                              {duplicateLabel}
+                            </MyButton>
+                          )}
+                          {r.targetCount !== null && (
+                            <>
                             <MyButton
                               onClick={() => handleTruncate(r.table)}
                               overrideClass='h-5 px-1.5 py-0 text-xs bg-amber-500 hover:bg-amber-600 shrink-0'
@@ -720,8 +820,9 @@ export default function CopyTableConn({ connections }: { connections: Connection
                             >
                               {runningKey === `drop-${r.table}` ? 'Running...' : 'Drop'}
                             </MyButton>
-                          </div>
-                        )}
+                            </>
+                          )}
+                        </div>
                       </td>
                     </tr>
                     {diffOpen && (() => {

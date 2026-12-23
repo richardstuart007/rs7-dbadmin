@@ -47,6 +47,17 @@ export function createArbitraryDb(connectionString: string): ArbitraryDb {
   }
 }
 
+//----------------------------------------------------------------------------------
+//  createArbitraryClient — an unconnected pg.Client for any database, for a caller that
+//  repeats a query and should not reconnect each time
+//  Params:  connectionString — the database URL
+//  Returns: the client; the caller must connect() and end() it
+//----------------------------------------------------------------------------------
+export function createArbitraryClient(connectionString: string): Client {
+  const client = new Client({ connectionString: stripSslMode(connectionString), ssl: resolveSsl(connectionString) })
+  return client
+}
+
 /** Run multiple queries sequentially on a single pg.Client connection — use for batched operations like DROP + CREATE + many INSERTs. */
 export async function runBatch(
   connectionString: string,
