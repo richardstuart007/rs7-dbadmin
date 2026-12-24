@@ -7,10 +7,11 @@ import BridgeTrackerPromoteConn from './BridgeTrackerPromoteConn'
 import SchemaSyncConn from './SchemaSyncConn'
 import BackupConn from './BackupConn'
 import CreateSQLConn from './CreateSQLConn'
+import HistoryConn from './HistoryConn'
 import LoggingConn from './LoggingConn'
 import type { ConnectionEntry } from '@/src/types/connections'
 
-type Tab = 'backup' | 'copy' | 'promote' | 'schema' | 'createsql' | 'logging'
+type Tab = 'backup' | 'copy' | 'promote' | 'schema' | 'createsql' | 'history' | 'logging'
 
 const TABS: { id: Tab; label: string }[] = [
   { id: 'createsql', label: 'Create SQL' },
@@ -18,23 +19,26 @@ const TABS: { id: Tab; label: string }[] = [
   { id: 'copy',      label: 'Copy Tables' },
   { id: 'promote',   label: 'Bridge Tracker → Prod' },
   { id: 'backup',    label: 'Backup' },
+  { id: 'history',   label: 'History' },
   { id: 'logging',   label: 'Logging' },
 ]
 
 //----------------------------------------------------------------------------------------------
-//  DatabaseToolsConn — tab container for CopyTableConn and SchemaSyncConn
+//  DatabaseToolsConn — tab container; one component per entry in TABS
 //  Receives flattened ConnectionEntry[] from the server page (read from connections.json).
 //----------------------------------------------------------------------------------------------
 export default function DatabaseToolsConn({ connections }: { connections: ConnectionEntry[] }) {
   const [activeTab, setActiveTab]   = useState<Tab>('createsql')
   const [loggingKey, setLoggingKey] = useState(0)
+  const [historyKey, setHistoryKey] = useState(0)
 
   //----------------------------------------------------------------------------------------------
-  //  Force LoggingConn to remount on every visit to the Logging tab, since tabs stay mounted
-  //  (just hidden) when switching — otherwise its one-time fetch never re-runs.
+  //  Force LoggingConn and HistoryConn to remount on every visit to their tab, since tabs stay mounted
+  //  (just hidden) when switching — otherwise their fetch would not re-run and new rows would be missing.
   //----------------------------------------------------------------------------------------------
   useEffect(() => {
     if (activeTab === 'logging') setLoggingKey(k => k + 1)
+    if (activeTab === 'history') setHistoryKey(k => k + 1)
   }, [activeTab])
 
   if (connections.length === 0) {
@@ -67,6 +71,7 @@ export default function DatabaseToolsConn({ connections }: { connections: Connec
         <div className={activeTab === 'promote'   ? '' : 'hidden'}><BridgeTrackerPromoteConn connections={connections} /></div>
         <div className={activeTab === 'schema'    ? '' : 'hidden'}><SchemaSyncConn connections={connections} /></div>
         <div className={activeTab === 'createsql' ? '' : 'hidden'}><CreateSQLConn  connections={connections} /></div>
+        <div className={activeTab === 'history'   ? '' : 'hidden'}><HistoryConn key={historyKey} /></div>
         <div className={activeTab === 'logging'   ? '' : 'hidden'}><LoggingConn key={loggingKey} /></div>
       </div>
     </div>

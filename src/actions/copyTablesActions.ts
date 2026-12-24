@@ -7,6 +7,10 @@ import { tmpdir } from 'os'
 import { write_logging } from 'rs7-shared/write_logging'
 import { compareDDLsFromUrls, fetchTableCountsFromUrl, fetchTableSequencesFromUrl, fetchTableMaxIdsFromUrl, fetchTableSizesFromUrl } from '@/src/actions/schemaSyncActions'
 import type { TableStatus } from '@/src/actions/schemaUtils'
+import { open_dba_group } from '@/src/actions/dbaLog'
+import { recordAction, runRecorded } from '@/src/lib/dbaRecord'
+import { redact } from '@/src/lib/duplicateTable'
+import { COPY_TAB_GROUP_NAMES, DBA_ACTIONS } from '@/src/lib/constants'
 
 const PG_BIN_PATHS = [
   'C:\\Program Files\\PostgreSQL\\18\\bin',
@@ -20,13 +24,32 @@ function execPg(cmd: string, options: ExecSyncOptions = {}) {
   return execSync(cmd, { ...options, env: { ...process.env, PATH: augmentedPath } })
 }
 
-function spawnPg(args: string[]): { stdout: string; stderr: string } {
+//----------------------------------------------------------------------------------
+//  spawnPg — runs psql with the given arguments
+//  Params:  args — psql arguments, the database URL first
+//  Returns: stdout; error — '' when psql exited with 0, otherwise what it reported (a refused
+//           connection says "FATAL", not "ERROR", so the text alone cannot be relied on)
+//----------------------------------------------------------------------------------
+function spawnPg(args: string[]): { stdout: string; error: string } {
   const augmentedPath = [...PG_BIN_PATHS, process.env.PATH ?? ''].join(';')
   const result = spawnSync('psql', args, {
     encoding: 'utf8',
     env: { ...process.env, PATH: augmentedPath }
   })
-  return { stdout: result.stdout ?? '', stderr: result.stderr ?? '' }
+  const reported = (result.stderr ?? '').trim() || result.error?.message || 'psql failed with no error text'
+  const error    = result.status === 0 ? '' : redact(reported)
+  return { stdout: result.stdout ?? '', error }
+}
+
+//----------------------------------------------------------------------------------
+//  runSql — runs one statement with psql
+//  Params:  url — the database; sql — the statement
+//  Returns: stdout; throws with the reported error if psql fails
+//----------------------------------------------------------------------------------
+function runSql(url: string, sql: string): string {
+  const { stdout, error } = spawnPg([url, '-t', '-c', sql])
+  if (error) throw new Error(error)
+  return stdout
 }
 
 //----------------------------------------------------------------------------------
@@ -39,14 +62,25 @@ export type CopyLog = {
   detail: string
 }
 
+//
+//  recorded, in every result below: false when the history (tdba_log) could not be saved
+//
 export type CopyResult = {
-  success: boolean
-  logs: CopyLog[]
+  success:  boolean
+  logs:     CopyLog[]
+  recorded: boolean
+}
+
+export type TableActionResult = {
+  success:  boolean
+  message:  string
+  recorded: boolean
 }
 
 export type BackupResult = {
   conflicts: string[]
   logs: CopyLog[]
+  recorded: boolean
 }
 
 export type TableComparisonRow = {
@@ -73,6 +107,7 @@ function stripUnsupportedParams(url: string): string {
 
 //----------------------------------------------------------------------------------
 //  check_target_state — check existence and row count for each table in target
+//  Throws if the target cannot be read
 //----------------------------------------------------------------------------------
 async function check_target_state(
   targetUrl: string,
@@ -82,10 +117,10 @@ async function check_target_state(
   const result: Record<string, { exists: boolean; count: number }> = {}
 
   for (const table of tables) {
-    const { stdout: existsOut } = spawnPg([
-      cleanTarget, '-t', '-c',
+    const existsOut = runSql(
+      cleanTarget,
       `SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'public' AND table_name = '${table}'`
-    ])
+    )
     const exists = parseInt(existsOut.trim(), 10) === 1
 
     if (!exists) {
@@ -93,7 +128,7 @@ async function check_target_state(
       continue
     }
 
-    const { stdout: countOut } = spawnPg([cleanTarget, '-t', '-c', `SELECT COUNT(*) FROM "${table}"`])
+    const countOut = runSql(cleanTarget, `SELECT COUNT(*) FROM "${table}"`)
     result[table] = { exists: true, count: parseInt(countOut.trim(), 10) || 0 }
   }
 
@@ -153,93 +188,122 @@ export async function get_tables({
 async function repair_sequences(cleanTargetUrl: string, table: string): Promise<CopyLog[]> {
   const logs: CopyLog[] = []
   try {
-    const { stdout } = spawnPg([
-      cleanTargetUrl, '-t', '-c',
+    const stdout = runSql(
+      cleanTargetUrl,
       `SELECT attname FROM pg_attribute JOIN pg_class ON pg_class.oid = pg_attribute.attrelid WHERE relname = '${table}' AND attnum > 0 AND NOT attisdropped AND pg_get_serial_sequence('public.${table}', attname) IS NOT NULL ORDER BY attnum LIMIT 1`
-    ])
+    )
     const colName = stdout.trim()
     if (!colName) return logs
 
-    const { stderr } = spawnPg([
-      cleanTargetUrl, '-c',
+    runSql(
+      cleanTargetUrl,
       `SELECT setval(pg_get_serial_sequence('public.${table}', '${colName}'), GREATEST(COALESCE(MAX("${colName}"), 0), 1), COALESCE(MAX("${colName}"), 0) > 0) FROM public."${table}"`
-    ])
-    if (stderr && /error/i.test(stderr)) {
-      logs.push({ event: 'ERROR', detail: `${table} — sequence repair failed: ${stderr.trim()}` })
-    } else {
-      logs.push({ event: 'SEQUENCE', detail: `${table} — sequence repaired` })
-    }
+    )
+    logs.push({ event: 'SEQUENCE', detail: `${table} — sequence repaired` })
   } catch (error) {
-    logs.push({ event: 'ERROR', detail: `${table} — sequence repair exception: ${(error as Error).message}` })
+    logs.push({ event: 'ERROR', detail: `${table} — sequence repair failed: ${(error as Error).message}` })
   }
   return logs
 }
 
 //----------------------------------------------------------------------------------
-//  repair_sequence — public server action: reset a table's sequence to MAX(pk)
+//  repair_sequence — public server action: reset a table's sequence to MAX(pk).
+//  Recorded in tdba_log.
 //----------------------------------------------------------------------------------
 export async function repair_sequence({
   targetUrl,
+  targetKey,
   table,
   caller = '',
   label  = '',
 }: {
   targetUrl: string
+  targetKey: string
   table:     string
   caller?:   string
   label?:    string
-}): Promise<{ success: boolean; message: string }> {
+}): Promise<TableActionResult> {
   const cleanTarget = stripUnsupportedParams(targetUrl)
+  const startedAt   = Date.now()
+  const log         = await open_dba_group({ group_name: COPY_TAB_GROUP_NAMES.SEQUENCE, target: targetKey, caller })
   const logs = await repair_sequences(cleanTarget, table)
   const hasError = logs.some(l => l.event === 'ERROR')
   const detail   = logs[0]?.detail ?? `${table} — no sequence found`
+  const recorded = await recordAction({
+    log,
+    action:      hasError ? DBA_ACTIONS.SEQUENCE_FAILED : DBA_ACTIONS.SEQUENCE,
+    table,
+    recs:        null,
+    duration_ms: Date.now() - startedAt,
+    error:       hasError ? detail : null,
+  })
   await write_logging({
     lg_functionname: 'repair_sequence',
     lg_caller:       caller,
     lg_msg:          `[${label || 'target'}] table=${table} — ` + (hasError ? `sequence repair failed: ${detail}` : `sequence repaired: ${detail}`),
     lg_severity:     hasError ? 'E' : 'I',
   })
-  return { success: !hasError, message: detail }
+  return { success: !hasError, message: detail, recorded }
 }
 
 //----------------------------------------------------------------------------------
 //  vacuum_table — public server action: VACUUM (FULL, ANALYZE) a table to reclaim
 //  disk space and refresh planner statistics. Rewrites the table under an exclusive
 //  lock — blocks reads/writes for the duration, unlike a plain VACUUM.
+//  Recorded in tdba_log.
 //----------------------------------------------------------------------------------
 export async function vacuum_table({
   targetUrl,
+  targetKey,
   table,
   caller = '',
   label  = '',
 }: {
   targetUrl: string
+  targetKey: string
   table:     string
   caller?:   string
   label?:    string
-}): Promise<{ success: boolean; message: string }> {
+}): Promise<TableActionResult> {
   const cleanTarget = stripUnsupportedParams(targetUrl)
-  const { stderr } = spawnPg([cleanTarget, '-c', `VACUUM (FULL, ANALYZE) "${table}"`])
-  if (stderr && /error/i.test(stderr)) {
-    const message = `${table} — vacuum failed: ${stderr.trim()}`
+  const log         = await open_dba_group({ group_name: COPY_TAB_GROUP_NAMES.VACUUM, target: targetKey, caller })
+  const done        = await runRecorded({
+    log,
+    action:       DBA_ACTIONS.VACUUMED,
+    failedAction: DBA_ACTIONS.VACUUM_FAILED,
+    table,
+    run: async () => {
+      runSql(cleanTarget, `VACUUM (FULL, ANALYZE) "${table}"`)
+      return null
+    },
+  })
+  const { recorded } = done
+  if (!done.ok) {
+    const message = `${table} — vacuum failed: ${done.error}`
     await write_logging({ lg_functionname: 'vacuum_table', lg_caller: caller, lg_msg: `[${label || 'target'}] table=${table} — ${message}`, lg_severity: 'E' })
-    return { success: false, message }
+    return { success: false, message, recorded }
   }
   const message = `${table} — vacuumed`
   await write_logging({ lg_functionname: 'vacuum_table', lg_caller: caller, lg_msg: `[${label || 'target'}] table=${table} — vacuumed`, lg_severity: 'I' })
-  return { success: true, message }
+  return { success: true, message, recorded }
 }
 
 //----------------------------------------------------------------------------------
 //  copy_tables — copy selected tables from source to target using pg_dump/psql
 //  Repairs sequences after each table. Skips tables with existing rows in target.
 //  psql runs with ON_ERROR_STOP=1; its stderr is parsed so load failures are reported.
+//  Recorded in tdba_log: one group per call, one row per table (Copied, Skipped or Copy failed),
+//  plus a row if a table's sequence could not be reset.
 //  Change history:
 //    2026-12-12 — psql now runs with ON_ERROR_STOP=1 and stderr is parsed for errors
+//    2026-12-24 — recorded in tdba_log; a failed sequence reset or an unreadable target now
+//                 counts as an error
 //----------------------------------------------------------------------------------
 export async function copy_tables({
   sourceUrl,
   targetUrl,
+  sourceKey,
+  targetKey,
   tables,
   sourceLabel = '',
   targetLabel = '',
@@ -247,6 +311,8 @@ export async function copy_tables({
 }: {
   sourceUrl: string
   targetUrl: string
+  sourceKey: string
+  targetKey: string
   tables: string[]
   sourceLabel?: string
   targetLabel?: string
@@ -254,6 +320,8 @@ export async function copy_tables({
 }): Promise<CopyResult> {
   const allLogs: CopyLog[] = []
   let hasError = false
+  let recorded = true
+  const group  = await open_dba_group({ group_name: COPY_TAB_GROUP_NAMES.COPY, source: sourceKey, target: targetKey, caller })
 
   const cleanSource = stripUnsupportedParams(sourceUrl)
   const cleanTarget = stripUnsupportedParams(targetUrl)
@@ -261,6 +329,14 @@ export async function copy_tables({
   for (const table of tables) {
     const tableLogs: CopyLog[] = []
     const tmpFile = join(tmpdir(), `copy_${table}_${Date.now()}.sql`)
+    const startedAt = Date.now()
+    //
+    //  What the history will say about this table; every way out of the block below sets it
+    //
+    let action: string            = DBA_ACTIONS.COPY_FAILED
+    let copyError: string | null  = 'Stopped unexpectedly'
+    let recs: number | null       = null
+    let sequenceError             = ''
 
     try {
       const state = await check_target_state(cleanTarget, [table])
@@ -273,6 +349,8 @@ export async function copy_tables({
         }
         tableLogs.push(log)
         allLogs.push(log)
+        action    = DBA_ACTIONS.SKIPPED
+        copyError = null
         continue
       }
 
@@ -283,7 +361,8 @@ export async function copy_tables({
       try {
         execPg(`pg_dump ${dumpFlags} "${cleanSource}" -f "${tmpFile}"`)
       } catch (error) {
-        const msg = (error as Error).message
+        const msg = redact((error as Error).message)
+        copyError = msg
         const log: CopyLog = { event: 'ERROR', detail: `${table} — pg_dump failed: ${msg}` }
         tableLogs.push(log)
         allLogs.push(log)
@@ -309,7 +388,7 @@ export async function copy_tables({
         psqlOutput = execPg(`psql -v ON_ERROR_STOP=1 "${cleanTarget}" -f "${tmpFile}"`, { encoding: 'utf8' }) as string
       } catch (error) {
         psqlFailed = true
-        psqlOutput = `${(error as any).stdout ?? ''}\n${(error as any).stderr ?? ''}`
+        psqlOutput = redact(`${(error as any).stdout ?? ''}\n${(error as any).stderr ?? ''}`)
       }
 
       const psqlLogs = parsePsqlOutput(psqlOutput)
@@ -331,13 +410,37 @@ export async function copy_tables({
         hasError = true
       }
 
+      const loadErrors = tableLogs.filter(l => l.event === 'ERROR').map(l => l.detail)
+      const copyLog    = psqlLogs.find(l => l.event === 'COPY')
+      if (loadErrors.length === 0) {
+        action    = DBA_ACTIONS.COPIED
+        copyError = null
+        recs      = copyLog ? parseInt(copyLog.detail, 10) : null
+      } else {
+        copyError = loadErrors.join('\n')
+      }
+
       const seqLogs = await repair_sequences(cleanTarget, table)
       for (const log of seqLogs) {
         allLogs.push(log)
+        if (log.event === 'ERROR') {
+          hasError      = true
+          sequenceError = log.detail
+        }
       }
 
+    } catch (error) {
+      copyError = redact((error as Error).message)
+      hasError  = true
+      allLogs.push({ event: 'ERROR', detail: `${table} — ${copyError}` })
     } finally {
       if (existsSync(tmpFile)) unlinkSync(tmpFile)
+      const saved = await recordAction({ log: group, action, table, recs, duration_ms: Date.now() - startedAt, error: copyError })
+      if (!saved) recorded = false
+      if (sequenceError) {
+        const sequenceSaved = await recordAction({ log: group, action: DBA_ACTIONS.SEQUENCE_FAILED, table, recs: null, duration_ms: 0, error: sequenceError })
+        if (!sequenceSaved) recorded = false
+      }
     }
   }
 
@@ -349,20 +452,24 @@ export async function copy_tables({
     lg_severity:     hasError ? 'E' : 'I',
   })
 
-  return { success: !hasError, logs: allLogs }
+  return { success: !hasError, logs: allLogs, recorded }
 }
 
 //----------------------------------------------------------------------------------
 //  backup_tables — snapshot target tables in-place before overwriting them
 //  Returns conflicts if any backup names already exist; creates nothing in that case.
+//  Recorded in tdba_log: one group per call, one row per table; nothing when blocked by a
+//  conflict. Throws if the target cannot be read.
 //----------------------------------------------------------------------------------
 export async function backup_tables({
   targetUrl,
+  targetKey,
   tables,
   caller = '',
   label  = '',
 }: {
   targetUrl: string
+  targetKey: string
   tables: { table: string; backupName: string }[]
   caller?: string
   label?:  string
@@ -371,10 +478,10 @@ export async function backup_tables({
   const backupNames = tables.map(t => t.backupName)
 
   const namesList = backupNames.map(n => `'${n}'`).join(',')
-  const { stdout: checkOut } = spawnPg([
-    cleanTarget, '-t', '-c',
+  const checkOut = runSql(
+    cleanTarget,
     `SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_name IN (${namesList})`
-  ])
+  )
   const existing = checkOut.split('\n').map(l => l.trim()).filter(l => l.length > 0 && !l.startsWith('('))
 
   if (existing.length > 0) {
@@ -384,17 +491,26 @@ export async function backup_tables({
       lg_msg:          `[${label || 'target'}] tables=${tables.map(t => t.table).join(', ')} — backup blocked, names already exist: ${existing.join(', ')}`,
       lg_severity:     'E',
     })
-    return { conflicts: existing, logs: [] }
+    return { conflicts: existing, logs: [], recorded: true }
   }
 
   const logs: CopyLog[] = []
+  let recorded = true
+  const group  = await open_dba_group({ group_name: COPY_TAB_GROUP_NAMES.BACKUP, target: targetKey, caller })
   for (const { table, backupName } of tables) {
-    const { stderr } = spawnPg([
-      cleanTarget, '-c',
-      `CREATE TABLE "${backupName}" AS SELECT * FROM "${table}"`
-    ])
-    if (stderr && /error/i.test(stderr)) {
-      logs.push({ event: 'ERROR', detail: `${backupName} — ${stderr.trim()}` })
+    const done = await runRecorded({
+      log:          group,
+      action:       `${DBA_ACTIONS.BACKED_UP} ${backupName}`,
+      failedAction: DBA_ACTIONS.BACKUP_FAILED,
+      table,
+      run: async () => {
+        runSql(cleanTarget, `CREATE TABLE "${backupName}" AS SELECT * FROM "${table}"`)
+        return null
+      },
+    })
+    if (!done.recorded) recorded = false
+    if (!done.ok) {
+      logs.push({ event: 'ERROR', detail: `${backupName} — ${done.error}` })
     } else {
       logs.push({ event: 'BACKUP', detail: `${backupName} — created from ${table}` })
     }
@@ -408,7 +524,7 @@ export async function backup_tables({
     lg_severity:     hasError ? 'E' : 'I',
   })
 
-  return { conflicts: [], logs }
+  return { conflicts: [], logs, recorded }
 }
 
 //----------------------------------------------------------------------------------
@@ -466,49 +582,77 @@ export async function compare_tables({
 }
 
 //----------------------------------------------------------------------------------
-//  truncate_table — remove all rows from a table in the target database
+//  truncate_table — remove all rows from a table in the target database.
+//  Recorded in tdba_log.
 //----------------------------------------------------------------------------------
 export async function truncate_table({
   targetUrl,
+  targetKey,
   table,
   caller = '',
   label  = '',
 }: {
   targetUrl: string
+  targetKey: string
   table:     string
   caller?:   string
   label?:    string
-}): Promise<{ success: boolean; message: string }> {
+}): Promise<TableActionResult> {
   const cleanTarget = stripUnsupportedParams(targetUrl)
-  const { stderr } = spawnPg([cleanTarget, '-c', `TRUNCATE TABLE "${table}" RESTART IDENTITY`])
-  if (stderr && /error/i.test(stderr)) {
-    await write_logging({ lg_functionname: 'truncate_table', lg_caller: caller, lg_msg: `[${label || 'target'}] table=${table} — truncate failed: ${stderr.trim()}`, lg_severity: 'E' })
-    return { success: false, message: stderr.trim() }
+  const log         = await open_dba_group({ group_name: COPY_TAB_GROUP_NAMES.TRUNCATE, target: targetKey, caller })
+  const done        = await runRecorded({
+    log,
+    action:       DBA_ACTIONS.TRUNCATED,
+    failedAction: DBA_ACTIONS.TRUNCATE_FAILED,
+    table,
+    run: async () => {
+      runSql(cleanTarget, `TRUNCATE TABLE "${table}" RESTART IDENTITY`)
+      return null
+    },
+  })
+  const { recorded } = done
+  if (!done.ok) {
+    await write_logging({ lg_functionname: 'truncate_table', lg_caller: caller, lg_msg: `[${label || 'target'}] table=${table} — truncate failed: ${done.error}`, lg_severity: 'E' })
+    return { success: false, message: done.error, recorded }
   }
   await write_logging({ lg_functionname: 'truncate_table', lg_caller: caller, lg_msg: `[${label || 'target'}] table=${table} — truncated and sequence reset`, lg_severity: 'I' })
-  return { success: true, message: `${table} truncated and sequence reset` }
+  return { success: true, message: `${table} truncated and sequence reset`, recorded }
 }
 
 //----------------------------------------------------------------------------------
-//  drop_table — permanently delete a table from the target database
+//  drop_table — permanently delete a table from the target database.
+//  Recorded in tdba_log.
 //----------------------------------------------------------------------------------
 export async function drop_table({
   targetUrl,
+  targetKey,
   table,
   caller = '',
   label  = '',
 }: {
   targetUrl: string
+  targetKey: string
   table:     string
   caller?:   string
   label?:    string
-}): Promise<{ success: boolean; message: string }> {
+}): Promise<TableActionResult> {
   const cleanTarget = stripUnsupportedParams(targetUrl)
-  const { stderr } = spawnPg([cleanTarget, '-c', `DROP TABLE "${table}"`])
-  if (stderr && /error/i.test(stderr)) {
-    await write_logging({ lg_functionname: 'drop_table', lg_caller: caller, lg_msg: `[${label || 'target'}] table=${table} — drop failed: ${stderr.trim()}`, lg_severity: 'E' })
-    return { success: false, message: stderr.trim() }
+  const log         = await open_dba_group({ group_name: COPY_TAB_GROUP_NAMES.DROP, target: targetKey, caller })
+  const done        = await runRecorded({
+    log,
+    action:       DBA_ACTIONS.DROPPED,
+    failedAction: DBA_ACTIONS.DROP_FAILED,
+    table,
+    run: async () => {
+      runSql(cleanTarget, `DROP TABLE "${table}"`)
+      return null
+    },
+  })
+  const { recorded } = done
+  if (!done.ok) {
+    await write_logging({ lg_functionname: 'drop_table', lg_caller: caller, lg_msg: `[${label || 'target'}] table=${table} — drop failed: ${done.error}`, lg_severity: 'E' })
+    return { success: false, message: done.error, recorded }
   }
   await write_logging({ lg_functionname: 'drop_table', lg_caller: caller, lg_msg: `[${label || 'target'}] table=${table} — dropped`, lg_severity: 'I' })
-  return { success: true, message: `${table} dropped` }
+  return { success: true, message: `${table} dropped`, recorded }
 }

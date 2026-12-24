@@ -70,3 +70,65 @@ export const DUPLICATE_ACTIONS = {
   COMPLETED:       'Process completed',
   STOPPED:         'Process stopped',
 }
+
+//
+//  Copy Tables tab: dba_group_name of the tdba_log rows its other buttons write
+//
+export const COPY_TAB_GROUP_NAMES = {
+  COPY:     'Copy Tables',
+  TRUNCATE: 'Truncate',
+  DROP:     'Drop',
+  BACKUP:   'Backup',
+  SEQUENCE: 'Sequence reset',
+  VACUUM:   'Vacuum',
+}
+
+//
+//  Backup tab: dba_group_name of the tdba_log rows each button (and its ALL button) writes.
+//  Down is not here: it exports to a file and changes no database.
+//
+export const BACKUP_TAB_GROUP_NAMES = {
+  SEQRESET: 'Backup tab: SeqReset',
+  DUP:      'Backup tab: Duplicate',
+  CLEAR:    'Backup tab: Clear',
+  COPY:     'Backup tab: Copy',
+  TOBASE:   'Backup tab: ToBase',
+  DROP:     'Backup tab: Drop',
+  UPLOAD:   'Backup tab: Upload',
+}
+
+//
+//  Copy Tables and Backup tabs: the dba_action texts written to tdba_log. BACKED_UP is followed
+//  by the backup table's name.
+//
+export const DBA_ACTIONS = {
+  COPIED:           'Copied',
+  COPY_FAILED:      'Copy failed',
+  SKIPPED:          'Skipped',
+  TRUNCATED:        'Truncated',
+  TRUNCATE_FAILED:  'Truncate failed',
+  DROPPED:          'Dropped',
+  DROP_FAILED:      'Drop failed',
+  BACKED_UP:        'Backed up to',
+  BACKUP_FAILED:    'Backup failed',
+  SEQUENCE:         DUPLICATE_ACTIONS.SEQUENCE,
+  SEQUENCE_FAILED:  DUPLICATE_ACTIONS.SEQUENCE_FAILED,
+  VACUUMED:         'Vacuumed',
+  VACUUM_FAILED:    'Vacuum failed',
+  DUPLICATED:       'Empty backup created',
+  DUPLICATE_FAILED: 'Create empty backup failed',
+  RESTORED:         'Restored',
+  RESTORE_FAILED:   'Restore failed',
+  UPLOADED:         'Uploaded',
+  UPLOAD_FAILED:    'Upload failed',
+}
+
+//
+//  tdba_log: the size of the dba_action column; a longer text is cut to fit
+//
+export const DBA_ACTION_MAX_LENGTH = 64
+
+//
+//  Copy Tables and Backup tabs: added to the result when an action could not be recorded
+//
+export const HISTORY_NOT_SAVED_TEXT = ' — but this could not be saved in the history (tdba_log)'

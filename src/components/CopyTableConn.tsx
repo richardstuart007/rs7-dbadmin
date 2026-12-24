@@ -21,7 +21,7 @@ import {
 import type { CopyLog, TableComparisonRow } from '@/src/actions/copyTablesActions'
 import type { TableStatus } from '@/src/actions/schemaUtils'
 import type { DuplicateRun } from '@/src/lib/duplicateRun'
-import { DUPLICATE_GROUP_NAME } from '@/src/lib/constants'
+import { DUPLICATE_GROUP_NAME, HISTORY_NOT_SAVED_TEXT } from '@/src/lib/constants'
 import { useDuplicateRun } from './useDuplicateRun'
 import DuplicateProgress from './DuplicateProgress'
 import ConnectionPicker from './ConnectionPicker'
@@ -43,7 +43,7 @@ const HELP_ITEMS: HelpItem[] = [
   },
   {
     heading: 'Duplicate',
-    body: 'Makes the target table an exact copy of the source table: drops it on the target, creates it again with every source row, creates its indexes and resets its sequence. Works whether or not the table exists on the target. Runs on the server with live progress; each step is saved in tdba_log. (On the Backup tab, Duplicate means something else: an empty copy inside one database.)',
+    body: 'Makes the target table an exact copy of the source table: drops it on the target, creates it again with every source row, creates its indexes and resets its sequence. Works whether or not the table exists on the target. Runs on the server with live progress; each step is shown on the History tab. (On the Backup tab, Duplicate means something else: an empty copy inside one database.)',
   },
   {
     heading: 'Truncate',
@@ -64,6 +64,10 @@ const HELP_ITEMS: HelpItem[] = [
   {
     heading: 'Sequence repair',
     body: 'After each table copy the sequence (auto-increment) is reset to MAX(pk) so future inserts do not collide with the copied rows.',
+  },
+  {
+    heading: 'History',
+    body: 'Copy, Duplicate, Truncate, Drop, Backup, Fix and Vacuum Full are all recorded, whether they work or fail. See the History tab.',
   },
 ]
 
@@ -253,13 +257,15 @@ export default function CopyTableConn({ connections }: { connections: Connection
       const result = await copy_tables({
         sourceUrl:   sourceConn.url,
         targetUrl:   targetConn.url,
+        sourceKey:   sourceConn.key,
+        targetKey:   targetConn.key,
         tables:      tableList,
         sourceLabel: sourceConn.label,
         targetLabel: targetConn.label,
         caller:      'CopyTableConn',
       })
       setLogs(result.logs)
-      setMessage(result.success ? 'Copy completed successfully' : 'Copy completed with errors — see log above')
+      setMessage(withHistoryWarning(result.success ? 'Copy completed successfully' : 'Copy completed with errors — see the Copy Log', result.recorded))
       //
       //  Derive per-table outcome from the log details, which are
       //  formatted as "<table> — <message>" for every event
@@ -304,8 +310,8 @@ export default function CopyTableConn({ connections }: { connections: Connection
     setRunningKey(`truncate-${table}`)
     setMessage(`Truncating ${table}...`)
     try {
-      const result = await truncate_table({ targetUrl: targetConn.url, table, caller: 'CopyTableConn', label: targetConn.label })
-      setMessage(result.success ? `${table} truncated` : `Truncate failed: ${result.message}`)
+      const result = await truncate_table({ targetUrl: targetConn.url, targetKey: targetConn.key, table, caller: 'CopyTableConn', label: targetConn.label })
+      setMessage(withHistoryWarning(result.success ? `${table} truncated` : `Truncate failed: ${result.message}`, result.recorded))
       setCopiedTables(prev => { const next = new Set(prev); next.delete(table); return next })
       setFailedTables(prev => { const next = new Set(prev); next.delete(table); return next })
       //
@@ -344,8 +350,8 @@ export default function CopyTableConn({ connections }: { connections: Connection
     setRunningKey(`drop-${table}`)
     setMessage(`Dropping ${table}...`)
     try {
-      const result = await drop_table({ targetUrl: targetConn.url, table, caller: 'CopyTableConn', label: targetConn.label })
-      setMessage(result.success ? `${table} dropped` : `Drop failed: ${result.message}`)
+      const result = await drop_table({ targetUrl: targetConn.url, targetKey: targetConn.key, table, caller: 'CopyTableConn', label: targetConn.label })
+      setMessage(withHistoryWarning(result.success ? `${table} dropped` : `Drop failed: ${result.message}`, result.recorded))
       setSelectedTables(prev => { const next = new Set(prev); next.delete(table); return next })
       setCopiedTables(prev => { const next = new Set(prev); next.delete(table); return next })
       setFailedTables(prev => { const next = new Set(prev); next.delete(table); return next })
@@ -468,10 +474,11 @@ export default function CopyTableConn({ connections }: { connections: Connection
     setRunning(true)
     setRunningKey(`fixseq-${side}-${table}`)
     setMessage(`Repairing sequence for ${table}...`)
-    const label = side === 'src' ? sourceConn?.label : targetConn?.label
+    const label     = side === 'src' ? sourceConn?.label : targetConn?.label
+    const actionKey = side === 'src' ? sourceKey : targetKey
     try {
-      const result = await repair_sequence({ targetUrl: url, table, caller: 'CopyTableConn', label })
-      setMessage(result.success ? `${table} — sequence repaired` : `Sequence repair failed: ${result.message}`)
+      const result = await repair_sequence({ targetUrl: url, targetKey: actionKey, table, caller: 'CopyTableConn', label })
+      setMessage(withHistoryWarning(result.success ? `${table} — sequence repaired` : `Sequence repair failed: ${result.message}`, result.recorded))
       await handleRefresh()
     } catch (error) {
       setMessage(`Error: ${(error as Error).message}`)
@@ -488,10 +495,11 @@ export default function CopyTableConn({ connections }: { connections: Connection
     setRunning(true)
     setRunningKey(`vacuum-${side}-${table}`)
     setMessage(`Vacuuming ${table}...`)
-    const label = side === 'src' ? sourceConn?.label : targetConn?.label
+    const label     = side === 'src' ? sourceConn?.label : targetConn?.label
+    const actionKey = side === 'src' ? sourceKey : targetKey
     try {
-      const result = await vacuum_table({ targetUrl: url, table, caller: 'CopyTableConn', label })
-      setMessage(result.success ? `${table} — vacuum full complete` : `Vacuum failed: ${result.message}`)
+      const result = await vacuum_table({ targetUrl: url, targetKey: actionKey, table, caller: 'CopyTableConn', label })
+      setMessage(withHistoryWarning(result.success ? `${table} — vacuum full complete` : `Vacuum failed: ${result.message}`, result.recorded))
       await handleRefresh()
     } catch (error) {
       setMessage(`Error: ${(error as Error).message}`)
@@ -516,14 +524,15 @@ export default function CopyTableConn({ connections }: { connections: Connection
         table,
         backupName: `${backupPrefix}_${table}`,
       }))
-      const result = await backup_tables({ targetUrl: targetConn.url, tables, caller: 'CopyTableConn', label: targetConn.label })
+      const result = await backup_tables({ targetUrl: targetConn.url, targetKey: targetConn.key, tables, caller: 'CopyTableConn', label: targetConn.label })
       if (result.conflicts.length > 0) {
         setBackupConflicts(result.conflicts)
         setMessage('Backup blocked — resolve conflicts before retrying')
       } else {
         setBackupLogs(result.logs)
-        const ok = result.logs.filter(l => l.event === 'BACKUP').length
-        setMessage(`Backup completed: ${ok} table${ok !== 1 ? 's' : ''} backed up in ${targetConn.label}`)
+        const ok      = result.logs.filter(l => l.event === 'BACKUP').length
+        const outcome = ok === result.logs.length ? 'Backup completed' : 'Backup completed with errors'
+        setMessage(withHistoryWarning(`${outcome}: ${ok} of ${result.logs.length} table${result.logs.length !== 1 ? 's' : ''} backed up in ${targetConn.label}`, result.recorded))
       }
     } catch (error) {
       setMessage(`Error: ${(error as Error).message}`)
@@ -920,4 +929,14 @@ export default function CopyTableConn({ connections }: { connections: Connection
       <MyConfirmDialog confirmDialog={confirmDialog} setConfirmDialog={setConfirmDialog} />
     </div>
   )
+}
+
+//----------------------------------------------------------------------------------------------
+//  withHistoryWarning — adds a warning to an action's result when it could not be recorded
+//  Params:  text — the result; recorded — whether the history row was saved
+//  Returns: the text to show
+//----------------------------------------------------------------------------------------------
+function withHistoryWarning(text: string, recorded: boolean): string {
+  const shown = recorded ? text : `${text}${HISTORY_NOT_SAVED_TEXT}`
+  return shown
 }

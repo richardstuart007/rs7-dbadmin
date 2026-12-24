@@ -3,6 +3,10 @@
 import { readdirSync, statSync, existsSync, readFileSync, writeFileSync, mkdirSync } from 'fs'
 import { join } from 'path'
 import { createArbitraryDb } from '@/src/lib/dbArbitrary'
+import { runRecorded } from '@/src/lib/dbaRecord'
+import type { ActionResult } from '@/src/lib/dbaRecord'
+import type { DbaGroup } from '@/src/actions/dbaLog'
+import { DBA_ACTIONS } from '@/src/lib/constants'
 
 //----------------------------------------------------------------------------------
 //  list_tables_url — list all public tables with row counts from a database URL
@@ -63,42 +67,100 @@ export async function check_tables_url(
 }
 
 //----------------------------------------------------------------------------------
-//  table_duplicate_url — CREATE TABLE backup LIKE base INCLUDING ALL
+//  table_duplicate_url — CREATE TABLE backup LIKE base INCLUDING ALL; recorded in tdba_log
+//  Params:  url — the database; from — base table; to — backup table; log — history group
+//  Returns: the outcome (see runRecorded)
 //----------------------------------------------------------------------------------
-export async function table_duplicate_url(url: string, from: string, to: string): Promise<void> {
-  const db = createArbitraryDb(url)
-  await db.query({ query: `CREATE TABLE public."${to}" (LIKE public."${from}" INCLUDING ALL)` })
+export async function table_duplicate_url(url: string, from: string, to: string, log: DbaGroup): Promise<ActionResult> {
+  const result = await runRecorded({
+    log,
+    action:       DBA_ACTIONS.DUPLICATED,
+    failedAction: DBA_ACTIONS.DUPLICATE_FAILED,
+    table:        to,
+    run,
+  })
+  return result
+
+  async function run(): Promise<number | null> {
+    const db = createArbitraryDb(url)
+    await db.query({ query: `CREATE TABLE public."${to}" (LIKE public."${from}" INCLUDING ALL)` })
+    return null
+  }
 }
 
 //----------------------------------------------------------------------------------
-//  table_copy_url — INSERT INTO backup SELECT * FROM base
+//  table_copy_url — INSERT INTO one table SELECT * FROM another; recorded in tdba_log
+//  Params:  url — the database; from, to — tables; log — history group; restoring — true when
+//           a backup is copied back to its base table, which the history words differently
+//  Returns: the outcome (see runRecorded); recs is the rows copied
 //----------------------------------------------------------------------------------
-export async function table_copy_url(url: string, from: string, to: string): Promise<void> {
-  const db = createArbitraryDb(url)
-  await db.query({ query: `INSERT INTO public."${to}" SELECT * FROM public."${from}"` })
+export async function table_copy_url(url: string, from: string, to: string, log: DbaGroup, restoring = false): Promise<ActionResult> {
+  const result = await runRecorded({
+    log,
+    action:       restoring ? DBA_ACTIONS.RESTORED : DBA_ACTIONS.COPIED,
+    failedAction: restoring ? DBA_ACTIONS.RESTORE_FAILED : DBA_ACTIONS.COPY_FAILED,
+    table:        to,
+    run,
+  })
+  return result
+
+  async function run(): Promise<number | null> {
+    const db = createArbitraryDb(url)
+    const inserted = await db.query({ query: `INSERT INTO public."${to}" SELECT * FROM public."${from}"` })
+    return inserted.rowCount
+  }
 }
 
 //----------------------------------------------------------------------------------
-//  table_truncate_url — TRUNCATE a table
+//  table_truncate_url — TRUNCATE a table; recorded in tdba_log
+//  Params:  url — the database; table — the table; log — history group
+//  Returns: the outcome (see runRecorded)
 //----------------------------------------------------------------------------------
-export async function table_truncate_url(url: string, table: string): Promise<void> {
-  const db = createArbitraryDb(url)
-  await db.query({ query: `TRUNCATE public."${table}"` })
+export async function table_truncate_url(url: string, table: string, log: DbaGroup): Promise<ActionResult> {
+  const result = await runRecorded({
+    log,
+    action:       DBA_ACTIONS.TRUNCATED,
+    failedAction: DBA_ACTIONS.TRUNCATE_FAILED,
+    table:        table,
+    run,
+  })
+  return result
+
+  async function run(): Promise<number | null> {
+    const db = createArbitraryDb(url)
+    await db.query({ query: `TRUNCATE public."${table}"` })
+    return null
+  }
 }
 
 //----------------------------------------------------------------------------------
-//  table_drop_url — DROP TABLE IF EXISTS
+//  table_drop_url — DROP TABLE IF EXISTS; recorded in tdba_log
+//  Params:  url — the database; table — the table; log — history group
+//  Returns: the outcome (see runRecorded)
 //----------------------------------------------------------------------------------
-export async function table_drop_url(url: string, table: string): Promise<void> {
-  const db = createArbitraryDb(url)
-  await db.query({ query: `DROP TABLE IF EXISTS public."${table}"` })
+export async function table_drop_url(url: string, table: string, log: DbaGroup): Promise<ActionResult> {
+  const result = await runRecorded({
+    log,
+    action:       DBA_ACTIONS.DROPPED,
+    failedAction: DBA_ACTIONS.DROP_FAILED,
+    table:        table,
+    run,
+  })
+  return result
+
+  async function run(): Promise<number | null> {
+    const db = createArbitraryDb(url)
+    await db.query({ query: `DROP TABLE IF EXISTS public."${table}"` })
+    return null
+  }
 }
 
 //----------------------------------------------------------------------------------
-//  table_seqreset_url — reset all sequences on a table to MAX(pk)
+//  table_seqreset_url — reset all sequences on a table to MAX(pk); recorded in tdba_log
+//  Params:  url — the database; table — the table; log — history group
+//  Returns: the outcome (see runRecorded)
 //----------------------------------------------------------------------------------
-export async function table_seqreset_url(url: string, table: string): Promise<void> {
-  const db = createArbitraryDb(url)
+export async function table_seqreset_url(url: string, table: string, log: DbaGroup): Promise<ActionResult> {
   const seqSql = `
 DO $$
 DECLARE
@@ -117,7 +179,20 @@ BEGIN
     PERFORM setval(r.seq, GREATEST(v, 1), v > 0);
   END LOOP;
 END $$`
-  await db.query({ query: seqSql })
+  const result = await runRecorded({
+    log,
+    action:       DBA_ACTIONS.SEQUENCE,
+    failedAction: DBA_ACTIONS.SEQUENCE_FAILED,
+    table:        table,
+    run,
+  })
+  return result
+
+  async function run(): Promise<number | null> {
+    const db = createArbitraryDb(url)
+    await db.query({ query: seqSql })
+    return null
+  }
 }
 
 //----------------------------------------------------------------------------------
@@ -143,19 +218,32 @@ export async function table_export_json(
 }
 
 //----------------------------------------------------------------------------------
-//  table_import_json — insert rows from a JSON file into a table in batches of 100
+//  table_import_json — insert rows from a JSON file into a table in batches of 100;
+//  recorded in tdba_log. A missing or unreadable file, or a failed insert, is a failure.
+//  Params:  url — the database; table — the table; filePath — the JSON file; log — history group
+//  Returns: the outcome (see runRecorded); recs is the rows inserted
 //----------------------------------------------------------------------------------
 export async function table_import_json(
   url: string,
   table: string,
-  filePath: string
-): Promise<number> {
-  if (!existsSync(filePath)) return 0
-  const BATCH = 100
-  const db = createArbitraryDb(url)
-  try {
+  filePath: string,
+  log: DbaGroup
+): Promise<ActionResult> {
+  const BATCH  = 100
+  const result = await runRecorded({
+    log,
+    action:       DBA_ACTIONS.UPLOADED,
+    failedAction: DBA_ACTIONS.UPLOAD_FAILED,
+    table,
+    run,
+  })
+  return result
+
+  async function run(): Promise<number | null> {
+    if (!existsSync(filePath)) throw new Error(`File not found: ${filePath}`)
+    const db = createArbitraryDb(url)
     const jsonData: Record<string, unknown>[] = JSON.parse(readFileSync(filePath, 'utf-8'))
-    if (!Array.isArray(jsonData) || jsonData.length === 0) return 0
+    if (!Array.isArray(jsonData)) throw new Error(`Not a list of rows: ${filePath}`)
     let total = 0
     for (let i = 0; i < jsonData.length; i += BATCH) {
       const batch = jsonData.slice(i, i + BATCH)
@@ -171,8 +259,6 @@ export async function table_import_json(
       total += result.rowCount ?? 0
     }
     return total
-  } catch {
-    return 0
   }
 }
 

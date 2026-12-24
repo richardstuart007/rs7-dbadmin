@@ -16,30 +16,16 @@
 
 import type { DbaLog } from '@/src/actions/dbaLog'
 import { DUPLICATE_ACTIONS } from '@/src/lib/constants'
-import { formatCount, formatDuration } from '@/src/lib/format'
+import { formatDbaLog } from '@/src/lib/formatDbaLog'
 
 export default function DuplicateStepLog({ logs, running }: { logs: DbaLog[]; running: boolean }) {
   if (logs.length === 0) return null
 
   const firstLog  = logs[0]
   const lastLog   = logs[logs.length - 1]
-  const startDate = new Date(firstLog.dba_created).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' })
+  const startDate = formatDbaLog(firstLog).date
   const outcome   = copyOutcome(lastLog.dba_action, running)
-  const displayLogs = logs.map((log, index) => {
-    const failed = log.dba_error !== null
-    return {
-      dba_dbaid:    log.dba_dbaid,
-      no:           index + 1,
-      time:         new Date(log.dba_created).toLocaleTimeString('en-GB'),
-      dba_table:    log.dba_table ?? '',
-      dba_action:   log.dba_action,
-      actionClass:  failed ? 'text-red-700 font-semibold' : '',
-      recs:         log.dba_recs !== null ? formatCount(log.dba_recs) : '',
-      duration:     index > 0 ? formatDuration(log.dba_duration_ms) : '',
-      failed,
-      dba_error:    log.dba_error,
-    }
-  })
+  const displayLogs = logs.map((log, index) => ({ ...formatDbaLog(log), no: index + 1 }))
 
   return (
     <div className='space-y-1'>

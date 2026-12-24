@@ -9,8 +9,8 @@
 //      the display text
 //
 //  2) NOTES
-//    This file also holds formatDuration. Both are used by the Bridge Tracker → Prod tab and
-//    its step log.
+//    This file also holds formatDuration. Used by the duplicate progress table and, through
+//    formatDbaLog, by its step log and the History tab.
 //==============================================================================================
 
 export function formatCount(n: number | null): string {

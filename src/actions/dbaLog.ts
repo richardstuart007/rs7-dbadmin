@@ -7,7 +7,7 @@
 //    Parameters:
 //      group       — the group this action belongs to (see start_dba_group)
 //      group_name  — what the group was, e.g. 'Bridge Tracker → Prod'
-//      action      — what was done, e.g. 'Truncated on prod'
+//      action      — what was done, e.g. 'Truncated'; cut to the column's size if longer
 //      source      — connection key read from (never a URL), if any
 //      target      — connection key changed (never a URL)
 //      table       — table acted on, if any
@@ -23,11 +23,19 @@
 //    tdba_log is in dbadmin's own database (POSTGRES_URL), not in the databases it changes, so
 //    one table covers every project and a copy cannot overwrite its own history.
 //    One click of a button that changes a database is one group. This file also holds
-//    start_dba_group, fetch_dba_logs and fetch_latest_dba_group. Any tab may use them.
+//    open_dba_group (a group whose rows are written as its actions finish), start_dba_group (a
+//    group that must be able to write its first row before anything runs), fetch_dba_logs and
+//    fetch_latest_dba_group. Any tab may use them.
+//    Group numbers are handed out one at a time, so two clicks at once cannot share one. A
+//    number is never reused: a click that ends up doing nothing leaves a gap.
+//
+//  3) CHANGE HISTORY
+//    2026-12-24 — added open_dba_group; group numbers handed out one at a time; long actions cut
 //==============================================================================================
 
 import { table_fetch } from 'rs7-shared/table_fetch'
 import { table_write } from 'rs7-shared/table_write'
+import { DBA_ACTION_MAX_LENGTH } from '@/src/lib/constants'
 
 const TABLE = 'tdba_log'
 
@@ -44,6 +52,23 @@ export type DbaLog = {
   dba_error:       string | null
   dba_created:     Date | string
 }
+
+//
+//  What every row of one group has in common. group is null when no number could be allocated;
+//  the group's actions still run but are not recorded.
+//
+export type DbaGroup = {
+  group:      number | null
+  group_name: string
+  source:     string | null
+  target:     string
+  caller:     string
+}
+
+//
+//  Kept on globalThis so a dev code reload cannot hand out the same number twice
+//
+const store = globalThis as typeof globalThis & { dbaGroups?: { last: number; turn: Promise<void> } }
 
 export async function write_dba_log({
   group,
@@ -74,7 +99,7 @@ export async function write_dba_log({
     columnValuePairs: [
       { column: 'dba_group',       value: group },
       { column: 'dba_group_name',  value: group_name },
-      { column: 'dba_action',      value: action },
+      { column: 'dba_action',      value: action.slice(0, DBA_ACTION_MAX_LENGTH) },
       { column: 'dba_source',      value: source },
       { column: 'dba_target',      value: target },
       { column: 'dba_table',       value: table },
@@ -87,8 +112,28 @@ export async function write_dba_log({
 }
 
 //----------------------------------------------------------------------------------
-//  start_dba_group — allocates the next group number (highest so far + 1) and writes
-//  the group's first row
+//  open_dba_group — allocates a group number without writing a row
+//  Params:  group_name, source, target, caller — as write_dba_log
+//  Returns: the group, to pass to each of its actions
+//----------------------------------------------------------------------------------
+export async function open_dba_group({
+  group_name,
+  source = null,
+  target,
+  caller = '',
+}: {
+  group_name: string
+  source?:    string | null
+  target:     string
+  caller?:    string
+}): Promise<DbaGroup> {
+  const group = await next_dba_group(caller)
+  const log: DbaGroup = { group, group_name, source, target, caller }
+  return log
+}
+
+//----------------------------------------------------------------------------------
+//  start_dba_group — allocates the next group number and writes the group's first row
 //  Params:  group_name, action, source, target, caller — as write_dba_log
 //  Returns: the group number, or null if the history could not be read or written
 //----------------------------------------------------------------------------------
@@ -105,19 +150,42 @@ export async function start_dba_group({
   target:     string
   caller?:    string
 }): Promise<number | null> {
-  const highest = await table_fetch({
-    caller,
-    table:     TABLE,
-    columns:   ['dba_group'],
-    orderBy:   'dba_group DESC',
-    limit:     1,
-    skipCache: true,
-  })
-  if (!highest.ok) return null
-  const group   = ((highest.data[0]?.dba_group as number | undefined) ?? 0) + 1
+  const group = await next_dba_group(caller)
+  if (group === null) return null
   const written = await write_dba_log({ group, group_name, action, source, target, caller })
   const result  = written ? group : null
   return result
+}
+
+//----------------------------------------------------------------------------------
+//  next_dba_group — the next group number: one more than the highest in tdba_log or the
+//  last one handed out, whichever is higher. Callers wait their turn.
+//  Params:  caller — for logging
+//  Returns: the number, or null if the history could not be read
+//----------------------------------------------------------------------------------
+async function next_dba_group(caller: string): Promise<number | null> {
+  const groups   = store.dbaGroups ??= { last: 0, turn: Promise.resolve() }
+  const previous = groups.turn
+  let release    = () => {}
+  groups.turn    = new Promise<void>(resolve => { release = resolve })
+  await previous
+  try {
+    const highest = await table_fetch({
+      caller,
+      table:     TABLE,
+      columns:   ['dba_group'],
+      orderBy:   'dba_group DESC',
+      limit:     1,
+      skipCache: true,
+    })
+    if (!highest.ok) return null
+    const saved = (highest.data[0]?.dba_group as number | undefined) ?? 0
+    const group = Math.max(saved, groups.last) + 1
+    groups.last = group
+    return group
+  } finally {
+    release()
+  }
 }
 
 //----------------------------------------------------------------------------------
